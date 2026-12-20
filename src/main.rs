@@ -78,6 +78,7 @@ th { background: #f2f2f2; }
 label { display: block; margin-top: 12px; font-weight: 600; }
 input, select { width: 100%; padding: 9px; margin-top: 4px; border: 1px solid #ddd; border-radius: 6px; font-size: 1rem; }
 button { margin-top: 16px; padding: 11px 22px; background: #0b5; color: #fff; border: 0; border-radius: 6px; font-size: 1rem; cursor: pointer; }
+a.btn { display:inline-block; margin-top:12px; margin-left:8px; padding:9px 16px; background:#0b5; color:#fff; text-decoration:none; border-radius:6px; }
 .valid { color: #0b5; font-weight: 700; }
 .invalid { color: #c00; font-weight: 700; }
 .mono { font-family: monospace; direction: ltr; text-align: left; }
@@ -96,6 +97,14 @@ fn esc(s: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+}
+
+fn csv_escape(s: &str) -> String {
+    if s.contains(',') || s.contains('"') || s.contains('\n') {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
 }
 
 fn page(title: &str, body: &str) -> Html<String> {
@@ -913,6 +922,8 @@ async fn reports_page(State(state): State<AppState>, jar: CookieJar) -> Response
         total_invoices, total_parties
     );
 
+    body.push_str(r#"<div class="card"><h2>تصدير سجل الصرف</h2><p class="meta">ملف تقرير للبنك المركزي (CSV/JSON) يشمل كل الفواتير مع بيانات الأطراف والبصمة:</p><a class="btn" href="/export.csv">تحميل CSV</a> <a class="btn" href="/export.json">تحميل JSON</a></div>"#);
+
     body.push_str("<div class=\"card\"><h2>حسب العملة</h2><table><tr><th>العملة</th><th>عدد الفواتير</th><th>إجمالي المبلغ (مصدر)</th><th>إجمالي المبلغ (هدف)</th></tr>");
     for r in &by_cur {
         let cur: String = r.get("source_currency");
@@ -965,6 +976,115 @@ async fn reports_page(State(state): State<AppState>, jar: CookieJar) -> Response
     body.push_str("</table></div>");
 
     page("التقارير", &body).into_response()
+}
+
+// ===== تصدير سجل الصرف (CSV / JSON للبنك المركزي) =====
+
+const EXPORT_SELECT: &str = "SELECT i.invoice_number, i.central_ref, i.fingerprint, t.date, t.source_currency, t.target_currency, t.amount_source, t.amount_target, t.rate, t.fee, s.full_name AS sender, s.national_id AS sender_nid, s.address_line AS sender_addr, r.full_name AS receiver, r.national_id AS receiver_nid, r.address_line AS receiver_addr
+FROM invoices i
+JOIN transactions t ON t.id = i.transaction_id
+JOIN parties s ON s.id = t.sender_id
+JOIN parties r ON r.id = t.receiver_id
+ORDER BY i.id";
+
+async fn export_rows(pool: &sqlx::SqlitePool) -> Vec<sqlx::sqlite::SqliteRow> {
+    sqlx::query(EXPORT_SELECT)
+        .fetch_all(pool)
+        .await
+        .unwrap_or_default()
+}
+
+async fn export_csv(State(state): State<AppState>, jar: CookieJar) -> Response {
+    if current_user(&jar, &state.pool).await.is_none() {
+        return Redirect::to("/login").into_response();
+    }
+    let rows = export_rows(&state.pool).await;
+    let date: String = sqlx::query_scalar("SELECT date('now')")
+        .fetch_one(&state.pool)
+        .await
+        .unwrap_or_default();
+
+    let mut csv = String::new();
+    csv.push('\u{FEFF}'); // BOM — ليقرأ Excel العربية بشكل صحيح
+    csv.push_str("invoice_number,central_ref,date,sender,sender_national_id,sender_address,receiver,receiver_national_id,receiver_address,source_currency,target_currency,amount_source,amount_target,rate,fee,fingerprint\n");
+    for r in &rows {
+        let fields = vec![
+            r.get::<String, _>("invoice_number"),
+            r.get::<String, _>("central_ref"),
+            r.get::<String, _>("date"),
+            r.get::<String, _>("sender"),
+            r.try_get::<String, _>("sender_nid").unwrap_or_default(),
+            r.try_get::<String, _>("sender_addr").unwrap_or_default(),
+            r.get::<String, _>("receiver"),
+            r.try_get::<String, _>("receiver_nid").unwrap_or_default(),
+            r.try_get::<String, _>("receiver_addr").unwrap_or_default(),
+            r.get::<String, _>("source_currency"),
+            r.get::<String, _>("target_currency"),
+            format!("{:.2}", r.get::<f64, _>("amount_source")),
+            format!("{:.2}", r.get::<f64, _>("amount_target")),
+            format!("{:.4}", r.get::<f64, _>("rate")),
+            format!("{:.2}", r.get::<f64, _>("fee")),
+            r.get::<String, _>("fingerprint"),
+        ];
+        csv.push_str(&fields.iter().map(|f| csv_escape(f)).collect::<Vec<_>>().join(","));
+        csv.push('\n');
+    }
+
+    let mut resp = Response::new(axum::body::Body::from(csv));
+    resp.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::header::HeaderValue::from_static("text/csv; charset=utf-8"),
+    );
+    let dispo = format!("attachment; filename=\"sarf-{}.csv\"", date);
+    if let Ok(v) = axum::http::header::HeaderValue::from_str(&dispo) {
+        resp.headers_mut().insert(axum::http::header::CONTENT_DISPOSITION, v);
+    }
+    resp
+}
+
+async fn export_json(State(state): State<AppState>, jar: CookieJar) -> Response {
+    if current_user(&jar, &state.pool).await.is_none() {
+        return Redirect::to("/login").into_response();
+    }
+    let rows = export_rows(&state.pool).await;
+    let date: String = sqlx::query_scalar("SELECT date('now')")
+        .fetch_one(&state.pool)
+        .await
+        .unwrap_or_default();
+
+    let mut arr: Vec<serde_json::Value> = Vec::new();
+    for r in &rows {
+        arr.push(serde_json::json!({
+            "invoice_number": r.get::<String,_>("invoice_number"),
+            "central_ref": r.get::<String,_>("central_ref"),
+            "date": r.get::<String,_>("date"),
+            "sender": r.get::<String,_>("sender"),
+            "sender_national_id": r.try_get::<String,_>("sender_nid").unwrap_or_default(),
+            "sender_address": r.try_get::<String,_>("sender_addr").unwrap_or_default(),
+            "receiver": r.get::<String,_>("receiver"),
+            "receiver_national_id": r.try_get::<String,_>("receiver_nid").unwrap_or_default(),
+            "receiver_address": r.try_get::<String,_>("receiver_addr").unwrap_or_default(),
+            "source_currency": r.get::<String,_>("source_currency"),
+            "target_currency": r.get::<String,_>("target_currency"),
+            "amount_source": r.get::<f64,_>("amount_source"),
+            "amount_target": r.get::<f64,_>("amount_target"),
+            "rate": r.get::<f64,_>("rate"),
+            "fee": r.get::<f64,_>("fee"),
+            "fingerprint": r.get::<String,_>("fingerprint"),
+        }));
+    }
+
+    let body = serde_json::to_string_pretty(&arr).unwrap_or_else(|_| "[]".to_string());
+    let mut resp = Response::new(axum::body::Body::from(body));
+    resp.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::header::HeaderValue::from_static("application/json; charset=utf-8"),
+    );
+    let dispo = format!("attachment; filename=\"sarf-{}.json\"", date);
+    if let Ok(v) = axum::http::header::HeaderValue::from_str(&dispo) {
+        resp.headers_mut().insert(axum::http::header::CONTENT_DISPOSITION, v);
+    }
+    resp
 }
 
 // ===== النسخ الاحتياطي =====
@@ -1093,6 +1213,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/rates", get(rates_page))
         .route("/rates/refresh", post(refresh_rates))
         .route("/reports", get(reports_page))
+        .route("/export.csv", get(export_csv))
+        .route("/export.json", get(export_json))
         .route("/backup", get(backup_page).post(create_backup))
         .with_state(state);
 
