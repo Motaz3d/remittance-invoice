@@ -1,0 +1,20 @@
+[Unit]
+Description=Remittance Invoice — سجل الصرف وفاتورة التحويلات
+After=network.target
+
+[Service]
+Type=simple
+User=remittance
+WorkingDirectory=/opt/remittance-invoice
+Environment=DATABASE_PATH=/opt/remittance-invoice/data/invoice.db
+Environment=BASE_URL=https://your-domain.example
+ExecStart=/opt/remittance-invoice/remittance-invoice
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

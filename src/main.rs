@@ -107,6 +107,19 @@ fn csv_escape(s: &str) -> String {
     }
 }
 
+fn json_response(status: u16, value: serde_json::Value) -> Response {
+    let body = serde_json::to_string(&value).unwrap_or_else(|_| "{}".to_string());
+    let mut resp = Response::new(axum::body::Body::from(body));
+    resp.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::header::HeaderValue::from_static("application/json; charset=utf-8"),
+    );
+    if let Ok(code) = axum::http::StatusCode::from_u16(status) {
+        *resp.status_mut() = code;
+    }
+    resp
+}
+
 fn page(title: &str, body: &str) -> Html<String> {
     Html(format!(
         "<!DOCTYPE html><html lang=\"ar\" dir=\"rtl\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{}</title><style>{}</style></head><body><header><strong>سجل الصرف وفاتورة التحويلات</strong><nav><a href=\"/new\">إصدار فاتورة</a><a href=\"/invoices\">الفواتير</a><a href=\"/verify\">تحقق</a><a href=\"/parties\">الأطراف</a><a href=\"/rates\">الأسعار</a><a href=\"/reports\">التقارير</a><a href=\"/backup\">النسخ</a><a href=\"/account\">الحساب</a><a href=\"/logout\">خروج</a></nav></header><main>{}</main></body></html>",
@@ -696,6 +709,66 @@ async fn verify_and_render(state: &AppState, invoice_number: &str, provided_fp: 
     page("التحقق", &body).into_response()
 }
 
+/// API تحقق برمجي (JSON) — عام: يستطيع أي نظام أو جهة مركزية التحقق من فاتورة.
+async fn api_verify(
+    State(state): State<AppState>,
+    Path(inv): Path<String>,
+    Query(q): Query<VerifyQuery>,
+) -> Response {
+    let row = sqlx::query(
+        "SELECT i.invoice_number, i.central_ref, i.fingerprint, t.date, t.source_currency, t.target_currency, t.amount_source, t.amount_target, t.rate, t.fee, s.full_name AS sender, r.full_name AS receiver
+         FROM invoices i
+         JOIN transactions t ON t.id = i.transaction_id
+         JOIN parties s ON s.id = t.sender_id
+         JOIN parties r ON r.id = t.receiver_id
+         WHERE i.invoice_number = ?",
+    )
+    .bind(&inv)
+    .fetch_optional(&state.pool)
+    .await
+    .unwrap_or_default();
+
+    let Some(r) = row else {
+        return json_response(404, serde_json::json!({ "valid": false, "error": "not_found" }));
+    };
+
+    let stored_fp: String = r.get("fingerprint");
+    let valid = match q.fp.as_deref() {
+        Some(provided) => verify::is_valid(&stored_fp, provided),
+        None => {
+            let sender: String = r.get("sender");
+            let receiver: String = r.get("receiver");
+            let amount_src: f64 = r.get("amount_source");
+            let amount_dst: f64 = r.get("amount_target");
+            let date: String = r.get("date");
+            let central_ref: String = r.get("central_ref");
+            let computed = invoice::invoice_fingerprint(
+                &inv, &central_ref, &sender, &receiver, amount_src, amount_dst, &date, &state.secret,
+            );
+            verify::is_valid(&stored_fp, &computed)
+        }
+    };
+
+    json_response(
+        200,
+        serde_json::json!({
+            "valid": valid,
+            "invoice_number": r.get::<String,_>("invoice_number"),
+            "central_ref": r.get::<String,_>("central_ref"),
+            "date": r.get::<String,_>("date"),
+            "sender": r.get::<String,_>("sender"),
+            "receiver": r.get::<String,_>("receiver"),
+            "source_currency": r.get::<String,_>("source_currency"),
+            "target_currency": r.get::<String,_>("target_currency"),
+            "amount_source": r.get::<f64,_>("amount_source"),
+            "amount_target": r.get::<f64,_>("amount_target"),
+            "rate": r.get::<f64,_>("rate"),
+            "fee": r.get::<f64,_>("fee"),
+            "fingerprint": stored_fp,
+        }),
+    )
+}
+
 // ===== الأطراف =====
 
 async fn list_parties(State(state): State<AppState>, jar: CookieJar) -> Response {
@@ -1209,6 +1282,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/invoice/:invoice", get(view_invoice))
         .route("/verify", get(verify_page))
         .route("/verify/:invoice", get(verify_invoice))
+        .route("/api/verify/:invoice", get(api_verify))
         .route("/parties", get(list_parties).post(create_party))
         .route("/rates", get(rates_page))
         .route("/rates/refresh", post(refresh_rates))

@@ -25,3 +25,36 @@ pub fn invoice_fingerprint(
     );
     sha256_hex(&canonical)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sha256_is_64_hex_chars() {
+        let h = sha256_hex("abc");
+        assert_eq!(h.len(), 64);
+        assert!(h.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn fingerprint_is_deterministic() {
+        let a = invoice_fingerprint("INV-1", "CB-1", "A", "B", 100.0, 14850.0, "2026-12-20", "s");
+        let b = invoice_fingerprint("INV-1", "CB-1", "A", "B", 100.0, 14850.0, "2026-12-20", "s");
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn fingerprint_changes_when_amount_tampered() {
+        let a = invoice_fingerprint("INV-1", "CB-1", "A", "B", 100.0, 14850.0, "2026-12-20", "s");
+        let b = invoice_fingerprint("INV-1", "CB-1", "A", "B", 101.0, 14850.0, "2026-12-20", "s");
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn fingerprint_changes_when_secret_changes() {
+        let a = invoice_fingerprint("INV-1", "CB-1", "A", "B", 100.0, 14850.0, "2026-12-20", "s1");
+        let b = invoice_fingerprint("INV-1", "CB-1", "A", "B", 100.0, 14850.0, "2026-12-20", "s2");
+        assert_ne!(a, b);
+    }
+}
