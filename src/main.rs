@@ -122,7 +122,7 @@ fn json_response(status: u16, value: serde_json::Value) -> Response {
 
 fn page(title: &str, body: &str) -> Html<String> {
     Html(format!(
-        "<!DOCTYPE html><html lang=\"ar\" dir=\"rtl\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{}</title><style>{}</style></head><body><header><strong>سجل الصرف وفاتورة التحويلات</strong><nav><a href=\"/new\">إصدار فاتورة</a><a href=\"/invoices\">الفواتير</a><a href=\"/verify\">تحقق</a><a href=\"/parties\">الأطراف</a><a href=\"/rates\">الأسعار</a><a href=\"/reports\">التقارير</a><a href=\"/backup\">النسخ</a><a href=\"/account\">الحساب</a><a href=\"/logout\">خروج</a></nav></header><main>{}</main></body></html>",
+        "<!DOCTYPE html><html lang=\"ar\" dir=\"rtl\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{}</title><style>{}</style></head><body><header><strong>سجل الصرف وفاتورة التحويلات</strong><nav><a href=\"/new\">إصدار فاتورة</a><a href=\"/invoices\">الفواتير</a><a href=\"/verify\">تحقق</a><a href=\"/parties\">الأطراف</a><a href=\"/rates\">الأسعار</a><a href=\"/reports\">التقارير</a><a href=\"/backup\">النسخ</a><a href=\"/register\">المركزي</a><a href=\"/account\">الحساب</a><a href=\"/logout\">خروج</a></nav></header><main>{}</main></body></html>",
         title, CSS, body
     ))
 }
@@ -1160,6 +1160,83 @@ async fn export_json(State(state): State<AppState>, jar: CookieJar) -> Response 
     resp
 }
 
+// ===== الجهة المركزية (سحب السجل عبر API) =====
+
+#[derive(Deserialize)]
+struct RegisterQuery {
+    key: Option<String>,
+}
+
+/// يبني مصفوفة JSON لكل فواتير السجل (نفس بيانات التصدير).
+async fn register_array(pool: &sqlx::SqlitePool) -> Vec<serde_json::Value> {
+    let rows = export_rows(pool).await;
+    let mut arr: Vec<serde_json::Value> = Vec::new();
+    for r in &rows {
+        arr.push(serde_json::json!({
+            "invoice_number": r.get::<String,_>("invoice_number"),
+            "central_ref": r.get::<String,_>("central_ref"),
+            "date": r.get::<String,_>("date"),
+            "sender": r.get::<String,_>("sender"),
+            "sender_national_id": r.try_get::<String,_>("sender_nid").unwrap_or_default(),
+            "sender_address": r.try_get::<String,_>("sender_addr").unwrap_or_default(),
+            "receiver": r.get::<String,_>("receiver"),
+            "receiver_national_id": r.try_get::<String,_>("receiver_nid").unwrap_or_default(),
+            "receiver_address": r.try_get::<String,_>("receiver_addr").unwrap_or_default(),
+            "source_currency": r.get::<String,_>("source_currency"),
+            "target_currency": r.get::<String,_>("target_currency"),
+            "amount_source": r.get::<f64,_>("amount_source"),
+            "amount_target": r.get::<f64,_>("amount_target"),
+            "rate": r.get::<f64,_>("rate"),
+            "fee": r.get::<f64,_>("fee"),
+            "fingerprint": r.get::<String,_>("fingerprint"),
+        }));
+    }
+    arr
+}
+
+/// سحب السجل (برمجي) — يتطلب مفتاحاً صحيحاً في ?key=.
+async fn api_register(State(state): State<AppState>, Query(q): Query<RegisterQuery>) -> Response {
+    let expected = db::get_setting(&state.pool, "register_api_key")
+        .await
+        .unwrap_or_default();
+    let provided = q.key.unwrap_or_default();
+    if expected.is_empty() || provided != expected {
+        return json_response(401, serde_json::json!({ "error": "unauthorized" }));
+    }
+    let arr = register_array(&state.pool).await;
+    json_response(200, serde_json::json!({ "count": arr.len(), "invoices": arr }))
+}
+
+/// صفحة إدارة مفتاح الجهة المركزية (محمية).
+async fn register_page(State(state): State<AppState>, jar: CookieJar) -> Response {
+    if current_user(&jar, &state.pool).await.is_none() {
+        return Redirect::to("/login").into_response();
+    }
+    let key = db::get_or_create_register_key(&state.pool).await;
+    let url = format!("{}/api/register?key={}", base_url(), key);
+    let body = format!(
+        r#"<div class="card"><h1>الجهة المركزية (سحب السجل)</h1>
+<p class="meta">رابط تسحبه الجهة المركزية (مثل البنك المركزي) دورياً للحصول على كل الفواتير (JSON):</p>
+<p class="mono" style="word-break:break-all;background:#f5f5f5;padding:8px">{url}</p>
+<p class="meta">المفتاح (سري — شاركه مع الجهة المركزية فقط): <span class="mono">{key}</span></p>
+<form method="post" action="/register"><button type="submit">تجديد المفتاح</button></form>
+</div>"#,
+        url = esc(&url),
+        key = esc(&key)
+    );
+    page("الجهة المركزية", &body).into_response()
+}
+
+/// يُجدّد مفتاح الجهة المركزية (يفقد الرابط القديم صلاحيته).
+async fn regenerate_register_key(State(state): State<AppState>, jar: CookieJar) -> Response {
+    if current_user(&jar, &state.pool).await.is_none() {
+        return Redirect::to("/login").into_response();
+    }
+    let new_key = db::random_hex(24);
+    db::set_setting(&state.pool, "register_api_key", &new_key).await;
+    Redirect::to("/register").into_response()
+}
+
 // ===== النسخ الاحتياطي =====
 
 /// ينشئ نسخة احتياطية متسقة عبر VACUUM INTO (آمن مع WAL).
@@ -1289,6 +1366,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/reports", get(reports_page))
         .route("/export.csv", get(export_csv))
         .route("/export.json", get(export_json))
+        .route("/register", get(register_page).post(regenerate_register_key))
+        .route("/api/register", get(api_register))
         .route("/backup", get(backup_page).post(create_backup))
         .with_state(state);
 
